@@ -61,10 +61,13 @@ app.get('/api/analyze',async(req,res)=>{try{
   store.predictions=store.predictions.slice(0,500);
  }
  // Settle a prior signal only after a later candle exists.
- for(const p of store.predictions){if(p.status!=='pending'||p.symbol!==symbol||p.interval!==interval)continue;const next=values.find(v=>v.datetime>p.sourceTime);if(next){const close=Number(next.close);p.exit=close;p.actualMove=close-p.entry;p.correct=p.direction==='UP'?close>p.entry:close<p.entry;p.status='settled';p.settledAt=next.datetime;}}
+ for(const p of store.predictions){if(p.status!=='pending'||p.symbol!==symbol||p.interval!==interval)continue;const next=values.find(v=>v.datetime>p.sourceTime);if(next){const close=Number(next.close);p.exit=close;p.actualMove=close-p.entry;p.outcome=close===p.entry?'TIE':((p.direction==='UP'?close>p.entry:close<p.entry)?'WIN':'LOSS');p.correct=p.outcome==='WIN';p.status='settled';p.settledAt=next.datetime;}}
  store.updatedAt=new Date().toISOString();writeStore(store);
  const settled=store.predictions.filter(p=>p.symbol===symbol&&p.interval===interval&&p.status==='settled');
- const wins=settled.filter(p=>p.correct).length;
- res.json({ok:true,symbol,interval,exchange:d.meta?.exchange||null,currency_base:d.meta?.currency_base||null,currency_quote:d.meta?.currency_quote||null,analysis:result,lastCandle:latest,updatedAt:store.updatedAt,performance:{tested:settled.length,wins,winRate:settled.length?+(wins/settled.length*100).toFixed(1):null,recent:settled.slice(0,30)},source:'Twelve Data'});
+ const wins=settled.filter(p=>p.outcome==='WIN'||(p.outcome===undefined&&p.correct)).length;
+ const losses=settled.filter(p=>p.outcome==='LOSS'||(p.outcome===undefined&&!p.correct&&p.exit!==p.entry)).length;
+ const ties=settled.filter(p=>p.outcome==='TIE'||p.exit===p.entry).length;
+ const decisive=wins+losses;
+ res.json({ok:true,symbol,interval,exchange:d.meta?.exchange||null,currency_base:d.meta?.currency_base||null,currency_quote:d.meta?.currency_quote||null,analysis:result,lastCandle:latest,updatedAt:store.updatedAt,performance:{tested:settled.length,wins,losses,ties,decisive,winRate:decisive?+(wins/decisive*100).toFixed(1):null,recent:settled.slice(0,30)},source:'Twelve Data'});
  }catch(e){res.status(502).json({ok:false,error:e.message})}});
 app.listen(PORT,'0.0.0.0',()=>console.log('Trading Signal Analyzer listening on '+PORT));
