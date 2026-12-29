@@ -2,17 +2,29 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import pg from 'pg';
+const { Pool } = pg;
+const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.DATABASE_URL ? { rejectUnauthorized: false } : undefined, max: 5 });
+const dbReady = (async () => {
+ if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is not configured.');
+ await pool.query('CREATE TABLE IF NOT EXISTS predictions (id BIGSERIAL PRIMARY KEY, signal_key TEXT UNIQUE NOT NULL, symbol TEXT NOT NULL, interval TEXT NOT NULL, source_time TEXT NOT NULL, entry DOUBLE PRECISION NOT NULL, direction TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), status TEXT NOT NULL DEFAULT \'pending\', exit_price DOUBLE PRECISION, outcome TEXT, settled_at TEXT)');
+ await pool.query('CREATE INDEX IF NOT EXISTS predictions_symbol_interval_status_idx ON predictions(symbol, interval, status)');
+ console.log('PostgreSQL history storage ready');
+})();
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
-const store = { predictions: [], updatedAt: null };
+let storeUpdatedAt = null;
 const API = 'https://api.twelvedata.com';
 // Serve only the dashboard; never expose server source or runtime files.
 app.get('/', (_req,res) => res.sendFile(path.join(ROOT,'index.html')));
 
-function readStore(){return store}
-function writeStore(next){store.predictions=next.predictions;store.updatedAt=next.updatedAt}
+async function getPerformance(symbol, interval) {
+ const result = await pool.query('SELECT signal_key AS key, symbol, interval, source_time AS "sourceTime", entry, direction, created_at AS "createdAt", status, exit_price AS exit, outcome, settled_at AS "settledAt" FROM predictions WHERE symbol=$1 AND interval=$2 AND status=\'settled\' ORDER BY id DESC LIMIT 500', [symbol, interval]);
+ const rows=result.rows, wins=rows.filter(p=>p.outcome==='WIN').length, losses=rows.filter(p=>p.outcome==='LOSS').length, ties=rows.filter(p=>p.outcome==='TIE').length, decisive=wins+losses;
+ return { tested:rows.length,wins,losses,ties,decisive,winRate:decisive?+(wins/decisive*100).toFixed(1):null,recent:rows.slice(0,30).map(p=>({...p,correct:p.outcome==='WIN'})) };
+}
 function clamp(n,a,b){return Math.max(a,Math.min(b,n))}
 function ema(values,period){const k=2/(period+1);let v=values[0];for(let i=1;i<values.length;i++)v=values[i]*k+v*(1-k);return v}
 function rsi(values,period=14){if(values.length<=period)return null;let gain=0,loss=0;for(let i=1;i<=period;i++){const d=values[i]-values[i-1];if(d>0)gain+=d;else loss-=d}let ag=gain/period,al=loss/period;for(let i=period+1;i<values.length;i++){const d=values[i]-values[i-1];ag=(ag*(period-1)+Math.max(d,0))/period;al=(al*(period-1)+Math.max(-d,0))/period}return al===0?100:100-100/(1+ag/al)}
@@ -46,7 +58,7 @@ async function td(params){
  const response=await fetch(url,{signal:AbortSignal.timeout(15000),headers:{accept:'application/json'}});
  const data=await response.json();if(!response.ok||data.status==='error'||data.code)throw new Error(data.message||'Twelve Data request failed');return data;
 }
-app.get('/api/health',(_req,res)=>res.json({ok:true,service:'Trading Signal Analyzer',apiKeyConfigured:Boolean(process.env.TWELVE_DATA_API_KEY)}));
+app.get('/api/health',async(_req,res)=>{try{await dbReady;await pool.query('SELECT 1');res.json({ok:true,service:'Trading Signal Analyzer',apiKeyConfigured:Boolean(process.env.TWELVE_DATA_API_KEY),database:'connected'})}catch(e){res.status(503).json({ok:false,error:e.message,database:'disconnected'})}});
 app.get('/api/config',(_req,res)=>res.json({ok:true,apiKeyConfigured:Boolean(process.env.TWELVE_DATA_API_KEY),provider:'Twelve Data',otcSupported:false}));
 app.get('/api/search',async(req,res)=>{try{const q=String(req.query.q||'').trim();if(q.length<2)return res.status(400).json({ok:false,error:'Enter at least 2 characters.'});const d=await td({path:'/symbol_search',query:{symbol:q}});res.json({ok:true,data:(d.data||[]).slice(0,15).map(x=>({symbol:x.symbol,name:x.instrument_name,exchange:x.exchange,country:x.country,type:x.instrument_type}))})}catch(e){res.status(502).json({ok:false,error:e.message})}});
 app.get('/api/analyze',async(req,res)=>{try{
@@ -54,20 +66,14 @@ app.get('/api/analyze',async(req,res)=>{try{
  const interval=String(req.query.interval||'1min');if(!['1min','5min','15min'].includes(interval))throw new Error('Unsupported interval.');
  const d=await td({path:'/time_series',query:{symbol,interval,outputsize:'200',timezone:'UTC',order:'ASC'}});
  if(!Array.isArray(d.values)||d.values.length<60)throw new Error('Insufficient candle data returned for this symbol/timeframe.');
- const values=d.values;const result=analyze(values);const store=readStore();
+ await dbReady;
+ const values=d.values;const result=analyze(values);
  const latest=values.at(-1);const key=symbol+'|'+interval+'|'+latest.datetime;
- if(!store.predictions.some(p=>p.key===key)&&result.direction!=='WAIT'){
-  store.predictions.unshift({key,symbol,interval,sourceTime:latest.datetime,entry:result.price,direction:result.direction,createdAt:new Date().toISOString(),status:'pending'});
-  store.predictions=store.predictions.slice(0,500);
- }
- // Settle a prior signal only after a later candle exists.
- for(const p of store.predictions){if(p.status!=='pending'||p.symbol!==symbol||p.interval!==interval)continue;const next=values.find(v=>v.datetime>p.sourceTime);if(next){const close=Number(next.close);p.exit=close;p.actualMove=close-p.entry;p.outcome=close===p.entry?'TIE':((p.direction==='UP'?close>p.entry:close<p.entry)?'WIN':'LOSS');p.correct=p.outcome==='WIN';p.status='settled';p.settledAt=next.datetime;}}
- store.updatedAt=new Date().toISOString();writeStore(store);
- const settled=store.predictions.filter(p=>p.symbol===symbol&&p.interval===interval&&p.status==='settled');
- const wins=settled.filter(p=>p.outcome==='WIN'||(p.outcome===undefined&&p.correct)).length;
- const losses=settled.filter(p=>p.outcome==='LOSS'||(p.outcome===undefined&&!p.correct&&p.exit!==p.entry)).length;
- const ties=settled.filter(p=>p.outcome==='TIE'||p.exit===p.entry).length;
- const decisive=wins+losses;
- res.json({ok:true,symbol,interval,exchange:d.meta?.exchange||null,currency_base:d.meta?.currency_base||null,currency_quote:d.meta?.currency_quote||null,analysis:result,lastCandle:latest,updatedAt:store.updatedAt,performance:{tested:settled.length,wins,losses,ties,decisive,winRate:decisive?+(wins/decisive*100).toFixed(1):null,recent:settled.slice(0,30)},source:'Twelve Data'});
+ if(result.direction!=='WAIT') await pool.query('INSERT INTO predictions(signal_key,symbol,interval,source_time,entry,direction) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(signal_key) DO NOTHING',[key,symbol,interval,latest.datetime,result.price,result.direction]);
+ const pendingResult=await pool.query('SELECT id,source_time,entry,direction FROM predictions WHERE symbol=$1 AND interval=$2 AND status=\'pending\'',[symbol,interval]);
+ for(const p of pendingResult.rows){const next=values.find(v=>v.datetime>p.source_time);if(!next)continue;const close=Number(next.close);const outcome=close===p.entry?'TIE':((p.direction==='UP'?close>p.entry:close<p.entry)?'WIN':'LOSS');await pool.query('UPDATE predictions SET status=\'settled\',exit_price=$1,outcome=$2,settled_at=$3 WHERE id=$4 AND status=\'pending\'',[close,outcome,next.datetime,p.id]);}
+ storeUpdatedAt=new Date().toISOString();
+ const performance=await getPerformance(symbol,interval);
+ res.json({ok:true,symbol,interval,exchange:d.meta?.exchange||null,currency_base:d.meta?.currency_base||null,currency_quote:d.meta?.currency_quote||null,analysis:result,lastCandle:latest,updatedAt:storeUpdatedAt,performance,source:'Twelve Data'});
  }catch(e){res.status(502).json({ok:false,error:e.message})}});
 app.listen(PORT,'0.0.0.0',()=>console.log('Trading Signal Analyzer listening on '+PORT));
