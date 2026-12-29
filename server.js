@@ -6,18 +6,19 @@ import { fileURLToPath } from 'node:url';
 const app = express();
 const PORT = process.env.PORT || 3000;
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
-const DATA = path.join(ROOT, 'data', 'trading-state.json');
+const store = { predictions: [], updatedAt: null };
 const API = 'https://api.twelvedata.com';
-app.use(express.static(ROOT));
+// Serve only the dashboard; never expose server source or runtime files.
 app.get('/', (_req,res) => res.sendFile(path.join(ROOT,'index.html')));
 
-function readStore(){try{return JSON.parse(fs.readFileSync(DATA,'utf8'))}catch{return {predictions:[],updatedAt:null}}}
-function writeStore(s){try{fs.mkdirSync(path.dirname(DATA),{recursive:true});fs.writeFileSync(DATA,JSON.stringify(s,null,2))}catch(e){console.error('State persistence unavailable:',e.message)}}
+function readStore(){return store}
+function writeStore(next){store.predictions=next.predictions;store.updatedAt=next.updatedAt}
 function clamp(n,a,b){return Math.max(a,Math.min(b,n))}
 function ema(values,period){const k=2/(period+1);let v=values[0];for(let i=1;i<values.length;i++)v=values[i]*k+v*(1-k);return v}
 function rsi(values,period=14){if(values.length<=period)return null;let gain=0,loss=0;for(let i=1;i<=period;i++){const d=values[i]-values[i-1];if(d>0)gain+=d;else loss-=d}let ag=gain/period,al=loss/period;for(let i=period+1;i<values.length;i++){const d=values[i]-values[i-1];ag=(ag*(period-1)+Math.max(d,0))/period;al=(al*(period-1)+Math.max(-d,0))/period}return al===0?100:100-100/(1+ag/al)}
 function analyze(values){
- const closes=values.map(x=>Number(x.close)).reverse(), highs=values.map(x=>Number(x.high)).reverse(), lows=values.map(x=>Number(x.low)).reverse(), vols=values.map(x=>Number(x.volume)||0).reverse();
+ // Twelve Data is requested with order=ASC: preserve oldest-to-newest order.
+ const closes=values.map(x=>Number(x.close)), highs=values.map(x=>Number(x.high)), lows=values.map(x=>Number(x.low)), vols=values.map(x=>Number(x.volume)||0);
  if(closes.length<60)throw new Error('At least 60 candles are required for a stable analysis.');
  const last=closes.at(-1), prev=closes.at(-2), e9=ema(closes.slice(-80),9),e21=ema(closes.slice(-100),21),e50=ema(closes.slice(-150),50);
  const fast=ema(closes.slice(-80),12),slow=ema(closes.slice(-100),26),macd=fast-slow;
